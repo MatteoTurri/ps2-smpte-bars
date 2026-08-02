@@ -23,7 +23,31 @@ typedef struct {
 extern const LevelPreset g_levels[];
 extern const int g_level_count;
 
-/* Draw the 7 vertical 100% SMPTE bars filling the whole active framebuffer. */
-void smpte_draw(GSGLOBAL *gsGlobal, const LevelPreset *lvl);
+/*
+ * Test patterns.
+ *
+ * BARS measures *levels*: seven flat full-height fields, ideal for setting
+ * per-channel gain, useless for anything to do with sampling.
+ *
+ * GRATING measures *sampling*: alternating one-pixel-wide vertical columns,
+ * i.e. the highest horizontal frequency the current dot clock can carry. It is
+ * the pattern to use when checking that a scaler has locked onto the right
+ * sample rate and sampling phase -- a correct lock renders crisp alternating
+ * lines, a wrong decimation factor or phase collapses them into moire, beating
+ * or flat grey. Flat bars give a sample-rate detector almost no horizontal
+ * transitions to work with, so they cannot tell a good lock from a bad one.
+ */
+enum {
+    PATTERN_BARS = 0,
+    PATTERN_GRATING,
+    PATTERN_COUNT
+};
+
+const char *pattern_name(int pattern);
+
+/* Draw the pattern over the whole active framebuffer.
+ * The caller must already have cleared the screen to lvl->floor: GRATING only
+ * paints its "on" columns and relies on that background for the "off" ones. */
+void pattern_draw(GSGLOBAL *gsGlobal, int pattern, const LevelPreset *lvl);
 
 #endif /* SMPTE_H */

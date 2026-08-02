@@ -1,13 +1,18 @@
 /*
- * PS2 SMPTE 100% colour bars generator.
+ * PS2 video test pattern generator.
  *
- * Displays full-intensity SMPTE colour bars at every output mode the GS can
- * drive, so you can calibrate the per-channel gain of a RetroTink 4K (or any
- * scaler) at each resolution the PlayStation 2 can produce.
+ * Drives every output mode the GS can produce and, in the SDTV modes, every
+ * horizontal dot clock it can produce, so you can set up a RetroTink 4K (or
+ * any scaler) against a known reference:
+ *
+ *   100% SMPTE bars  - per-channel gain and levels.
+ *   1px grating      - horizontal sample rate and sampling phase.
  *
  * Two views:
- *   MENU  - scrollable list to pick a resolution.
- *   BARS  - the colour bars in the selected mode, with an optional HUD.
+ *   MENU    - scrollable list to pick a resolution (Left/Right stage the SDTV
+ *             width).
+ *   PATTERN - the pattern in the selected mode, with an optional HUD.
+ *             Left/Right step the dot clock live.
  */
 #include <stdio.h>
 #include <string.h>
@@ -91,7 +96,7 @@ static void force_576p_timing(void)
 #define HUD_COLS   44.0f
 #define TEXT_MARGIN 0.04f  /* left/right margin as a fraction of width        */
 
-enum { VIEW_MENU, VIEW_BARS };
+enum { VIEW_MENU, VIEW_PATTERN };
 
 static GSGLOBAL *gsGlobal;
 static GSFONTM  *gsFontM;
@@ -125,15 +130,39 @@ static void pad_init(void)
 
 /* ----------------------------------------------------------------- video */
 
-/* (Re)configure the GS for the given mode index and prepare it for drawing. */
-static void apply_mode(int idx)
+/* Force the PCRTC decimation factor for an SDTV mode.
+ *
+ * gsKit derives MagH as `DW / Width - 1` (gsInit.c) with integer division from
+ * a nominal DW of 2880 VCK units. That lands on the factor real PS2 software
+ * uses for 640/512/384, but on 320 it picks 9 and on 256 it picks 11 -- dot
+ * clocks no game produces and that no scaler's PS2 sample-rate table knows
+ * about. So we set MagH/DW ourselves for every width and stop depending on
+ * that truncation.
+ *
+ * gsKit_init_screen() has already centred the framebuffer using its own DW
+ * (it leaves gsGlobal->DW == (MagH+1) * Width), so shifting StartX by half the
+ * difference keeps the picture exactly where gsKit put it. DISPLAY1/2 are only
+ * written by gsInit.c -- never per frame -- so re-emitting them here sticks. */
+static void apply_sdtv_decimation(const SdtvWidth *sw)
 {
-    const VideoMode *m = &g_modes[idx];
+    gsGlobal->StartX += (gsGlobal->DW - sw->dw) / 2;
+    gsGlobal->MagH    = sw->factor - 1;
+    gsGlobal->DW      = sw->dw;
+
+    gsKit_set_display_offset(gsGlobal, 0, 0);
+}
+
+/* (Re)configure the GS for the given mode index and prepare it for drawing.
+ * w_idx selects the horizontal width; it is ignored for non-SDTV modes. */
+static void apply_mode(int idx, int w_idx)
+{
+    const VideoMode *m  = &g_modes[idx];
+    const SdtvWidth *sw = m->sdtv ? &g_sd_widths[w_idx] : NULL;
 
     gsGlobal->Mode            = m->mode;
     gsGlobal->Interlace       = m->interlace;
     gsGlobal->Field           = m->field;
-    gsGlobal->Width           = m->width;
+    gsGlobal->Width           = sw ? sw->width : m->width;
     gsGlobal->Height          = m->height;
     gsGlobal->PSM             = m->psm;
     gsGlobal->PSMZ            = GS_PSMZ_16;       /* unused, Z disabled */
@@ -145,6 +174,10 @@ static void apply_mode(int idx)
 
     gsKit_vram_clear(gsGlobal);
     gsKit_init_screen(gsGlobal);
+
+    if (sw)
+        apply_sdtv_decimation(sw);
+
     gsKit_mode_switch(gsGlobal, GS_ONESHOT);
     gsKit_set_test(gsGlobal, GS_ATEST_OFF);
 
@@ -181,7 +214,25 @@ static int menu_visible(void)
 
 /* ------------------------------------------------------------------ views */
 
-static void draw_menu(int cursor, int active, int level_idx)
+/* Subtitle under the title: everything you need to set up a sampling scaler
+ * for the highlighted mode, or just the cable hint when there is no width
+ * axis. Written into `out` (>= 48 bytes). */
+static void mode_summary(int idx, int w_idx, char *out, int outsz)
+{
+    const VideoMode *m = &g_modes[idx];
+
+    if (m->sdtv) {
+        const SdtvWidth *sw = &g_sd_widths[w_idx];
+        int t = sdtv_samples_x10(m->mode, sw->factor);
+
+        snprintf(out, outsz, "%dw  ADC %d  dec %d  %d.%d spl",
+                 sw->width, sdtv_master_rate(m->mode), sw->factor, t / 10, t % 10);
+    } else {
+        snprintf(out, outsz, "(%s)", m->signal);
+    }
+}
+
+static void draw_menu(int cursor, int active, int w_idx)
 {
     int   W = gsGlobal->Width;
     int   H = gsGlobal->Height;
@@ -191,6 +242,7 @@ static void draw_menu(int cursor, int active, int level_idx)
     float listTop = H * 0.18f;
     int   visible = menu_visible();
     int   start, i;
+    char  summary[48];
 
     u64 cBg    = GS_SETREG_RGBAQ(0x00, 0x00, 0x00, 0x80, 0x00);
     u64 cTitle = GS_SETREG_RGBAQ(0x80, 0xC0, 0xFF, 0x80, 0x00);
@@ -206,17 +258,31 @@ static void draw_menu(int cursor, int active, int level_idx)
 
     float ax = W * (1.0f - TEXT_MARGIN) - FONTM_CELL * scale; /* scroll arrow x */
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.06f, 2,
-                             scale, cTitle, "SMPTE 100% Color Bars");
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.05f, 2,
+                             scale, cTitle, "PS2 Video Test Patterns");
+
+    mode_summary(cursor, w_idx, summary, sizeof(summary));
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.11f, 2,
+                             scale, cFoot, summary);
 
     for (i = 0; i < visible; i++) {
         int  idx = start + i;
-        char row[64];
+        char row[80];
+        char wbuf[12];
         char cur  = (idx == cursor) ? '>' : ' ';
         char mark = (idx == active) ? '*' : ' ';
         u64  col  = (idx == cursor) ? cSel : cDim;
 
-        snprintf(row, sizeof(row), "%c%c %s", cur, mark, g_modes[idx].name);
+        /* The width is one global setting shared by all four SDTV modes, so
+         * every SDTV row shows it; only the highlighted one gets the arrows
+         * that say Left/Right will change it. */
+        wbuf[0] = '\0';
+        if (g_modes[idx].sdtv)
+            snprintf(wbuf, sizeof(wbuf), (idx == cursor) ? "<%d>" : " %d ",
+                     g_sd_widths[w_idx].width);
+
+        snprintf(row, sizeof(row), "%c%c %-17s%s", cur, mark,
+                 g_modes[idx].name, wbuf);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, x,
                                  listTop + i * lineH, 2, scale, col, row);
     }
@@ -229,13 +295,14 @@ static void draw_menu(int cursor, int active, int level_idx)
                                  listTop + (visible - 1) * lineH, 2, scale, cDim, "v");
 
     gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.93f, 2,
-                             scale, cFoot, "Up/Down move  L1/R1 page  X select");
+                             scale, cFoot, "Up/Dn move  L/R width  L1/R1 page  X sel");
 
     gsKit_queue_exec(gsGlobal);
     gsKit_sync_flip(gsGlobal);
 }
 
-static void draw_bars(int active, int level_idx, int show_hud)
+static void draw_pattern(int active, int w_idx, int pattern, int level_idx,
+                         int show_hud)
 {
     const VideoMode   *m   = &g_modes[active];
     const LevelPreset *lvl = &g_levels[level_idx];
@@ -245,7 +312,7 @@ static void draw_bars(int active, int level_idx, int show_hud)
     u64 floor_col = GS_SETREG_RGBAQ(lvl->floor, lvl->floor, lvl->floor, 0x80, 0x00);
     gsKit_clear(gsGlobal, floor_col);
 
-    smpte_draw(gsGlobal, lvl);
+    pattern_draw(gsGlobal, pattern, lvl);
 
     if (show_hud) {
         float scale = scale_for_cols(HUD_COLS);
@@ -253,13 +320,15 @@ static void draw_bars(int active, int level_idx, int show_hud)
         float x     = W * TEXT_MARGIN;
         float y     = H * 0.05f;
         u64   col   = GS_SETREG_RGBAQ(0x60, 0x60, 0x60, 0x80, 0x00);
-        char  l1[64], l2[64];
+        char  l1[64], l2[64], l3[64];
 
         snprintf(l1, sizeof(l1), "%s  (%s)", m->name, m->signal);
-        snprintf(l2, sizeof(l2), "%s   O=menu", lvl->name);
+        mode_summary(active, w_idx, l2, sizeof(l2));
+        snprintf(l3, sizeof(l3), "%s  %s  O=menu", lvl->name, pattern_name(pattern));
 
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y, 2, scale, col, l1);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y + lineH, 2, scale, col, l2);
+        gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y + 2 * lineH, 2, scale, col, l3);
     }
 
     gsKit_queue_exec(gsGlobal);
@@ -273,8 +342,11 @@ int main(int argc, char *argv[])
     struct padButtonStatus buttons;
     u32 old_pad = 0;
     int view      = VIEW_MENU;
-    int active    = g_default_mode;   /* currently applied GS mode  */
-    int cursor    = g_default_mode;   /* menu highlight             */
+    int active    = g_default_mode;       /* currently applied GS mode        */
+    int active_w  = g_sd_width_default;   /* width the GS is applied with     */
+    int cursor    = g_default_mode;       /* menu highlight                   */
+    int width_idx = g_sd_width_default;   /* width the menu will apply        */
+    int pattern   = PATTERN_BARS;
     int level_idx = 0;
     int show_hud  = 1;
     int redraw    = 2;                /* frames left to draw (both buffers) */
@@ -292,7 +364,7 @@ int main(int argc, char *argv[])
     gsFontM = gsKit_init_fontm();
     gsKit_fontm_unpack(gsFontM);
 
-    apply_mode(active);
+    apply_mode(active, active_w);
 
     for (;;) {
         u32 pressed = 0;
@@ -324,22 +396,52 @@ int main(int argc, char *argv[])
                 if (cursor < 0) cursor = 0;
                 redraw = 2;
             }
+            /* In the menu the width is only staged, never applied on the spot:
+             * the menu is drawn in whatever mode is currently active and we do
+             * not want a re-init (and a scaler re-lock) on every keypress. */
+            if ((pressed & PAD_RIGHT) && g_modes[cursor].sdtv) {
+                width_idx = (width_idx + 1) % g_sd_width_count;
+                redraw = 2;
+            }
+            if ((pressed & PAD_LEFT) && g_modes[cursor].sdtv) {
+                width_idx = (width_idx - 1 + g_sd_width_count) % g_sd_width_count;
+                redraw = 2;
+            }
             if (pressed & PAD_CROSS) {              /* apply selection */
-                if (cursor != active) {
-                    active = cursor;
-                    apply_mode(active);
+                if (cursor != active || width_idx != active_w) {
+                    active   = cursor;
+                    active_w = width_idx;
+                    apply_mode(active, active_w);
                 }
-                view = VIEW_BARS;
+                view = VIEW_PATTERN;
                 redraw = 2;
             }
             if (pressed & PAD_TRIANGLE) {           /* blind-recover safe mode */
-                active = g_default_mode;
-                cursor = active;
-                apply_mode(active);
-                view = VIEW_BARS;
+                active    = g_default_mode;
+                active_w  = g_sd_width_default;
+                cursor    = active;
+                width_idx = active_w;
+                apply_mode(active, active_w);
+                view = VIEW_PATTERN;
                 redraw = 2;
             }
-        } else { /* VIEW_BARS */
+        } else { /* VIEW_PATTERN */
+            /* Here Left/Right *do* apply immediately: stepping the dot clock
+             * while watching the pattern is the whole point -- you see the
+             * scaler re-detect without a round trip through the menu. */
+            if ((pressed & (PAD_LEFT | PAD_RIGHT)) && g_modes[active].sdtv) {
+                if (pressed & PAD_RIGHT)
+                    active_w = (active_w + 1) % g_sd_width_count;
+                else
+                    active_w = (active_w - 1 + g_sd_width_count) % g_sd_width_count;
+                width_idx = active_w;
+                apply_mode(active, active_w);
+                redraw = 2;
+            }
+            if (pressed & PAD_SQUARE) {             /* bars <-> 1px grating */
+                pattern = (pattern + 1) % PATTERN_COUNT;
+                redraw = 2;
+            }
             if (pressed & PAD_CROSS) {              /* cycle level preset */
                 level_idx = (level_idx + 1) % g_level_count;
                 redraw = 2;
@@ -349,25 +451,28 @@ int main(int argc, char *argv[])
                 redraw = 2;
             }
             if (pressed & (PAD_CIRCLE | PAD_START)) { /* back to menu */
-                cursor = active;
+                cursor    = active;
+                width_idx = active_w;
                 view = VIEW_MENU;
                 redraw = 2;
             }
             if (pressed & PAD_TRIANGLE) {           /* blind-recover safe mode */
-                if (active != g_default_mode) {
-                    active = g_default_mode;
-                    apply_mode(active);
+                if (active != g_default_mode || active_w != g_sd_width_default) {
+                    active   = g_default_mode;
+                    active_w = g_sd_width_default;
+                    apply_mode(active, active_w);
                 }
-                cursor = active;
+                cursor    = active;
+                width_idx = active_w;
                 redraw = 2;
             }
         }
 
         if (redraw > 0) {
             if (view == VIEW_MENU)
-                draw_menu(cursor, active, level_idx);
+                draw_menu(cursor, active, width_idx);
             else
-                draw_bars(active, level_idx, show_hud);
+                draw_pattern(active, active_w, pattern, level_idx, show_hud);
             redraw--;
         } else {
             /* Nothing changed: just pace at vsync. Both buffers already hold

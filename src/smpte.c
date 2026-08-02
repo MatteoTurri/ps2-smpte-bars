@@ -23,7 +23,7 @@ static const unsigned char bar_bits[7][3] = {
     {0, 0, 1},  /* blue    */
 };
 
-void smpte_draw(GSGLOBAL *gsGlobal, const LevelPreset *lvl)
+static void bars_draw(GSGLOBAL *gsGlobal, const LevelPreset *lvl)
 {
     int w = gsGlobal->Width;
     int h = gsGlobal->Height;
@@ -40,4 +40,32 @@ void smpte_draw(GSGLOBAL *gsGlobal, const LevelPreset *lvl)
         u64 color = GS_SETREG_RGBAQ(r, g, b, 0x80, 0x00);
         gsKit_prim_sprite(gsGlobal, (float)x1, 0.0f, (float)x2, (float)h, 1, color);
     }
+}
+
+/* One-pixel vertical grating: column 0 at peak, column 1 at floor, and so on.
+ * Only the peak columns are drawn -- the caller's clear already supplies the
+ * floor -- which also halves the number of sprites (320 at 640 wide). */
+static void grating_draw(GSGLOBAL *gsGlobal, const LevelPreset *lvl)
+{
+    int w = gsGlobal->Width;
+    int h = gsGlobal->Height;
+    int x;
+
+    u64 on = GS_SETREG_RGBAQ(lvl->peak, lvl->peak, lvl->peak, 0x80, 0x00);
+
+    for (x = 0; x < w; x += 2)
+        gsKit_prim_sprite(gsGlobal, (float)x, 0.0f, (float)(x + 1), (float)h, 1, on);
+}
+
+const char *pattern_name(int pattern)
+{
+    return (pattern == PATTERN_GRATING) ? "1px grating" : "100% bars";
+}
+
+void pattern_draw(GSGLOBAL *gsGlobal, int pattern, const LevelPreset *lvl)
+{
+    if (pattern == PATTERN_GRATING)
+        grating_draw(gsGlobal, lvl);
+    else
+        bars_draw(gsGlobal, lvl);
 }
