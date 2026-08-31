@@ -143,8 +143,12 @@ The HUD in the top-left shows the current mode and signal type, the sampling
 summary (width, ADC sample rate, decimation factor, expected samples/line), and
 the active preset and pattern. Hide it with **Select** for a clean measurement.
 
-At 256 pixels wide the HUD and menu text are visibly blocky — the text keeps its
-physical size on screen, but the mode simply has fewer pixels to draw it with.
+At 384 pixels wide and below, the text stops shrinking with the framebuffer: a
+40-column line would be 7 pixels tall there, so the glyph cell holds a 10-pixel
+floor and the HUD, the menu rows and the bottom hint switch to shorter wordings
+(`256w dec10 343.2spl`, truncated mode names) to fit the columns that are left.
+It is visibly blocky at 256 — the mode has that few pixels to draw it with — but
+it stays readable.
 
 > If you switch to a mode your display/scaler can't sync and lose the picture,
 > press **△** to return to 480i NTSC.

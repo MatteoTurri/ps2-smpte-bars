@@ -88,13 +88,22 @@ static void force_576p_timing(void)
 }
 
 /* FontM renders a fixed 26x26 monospace cell at scale 1.0: both the per-glyph
- * X advance and the line height are 26*scale pixels. We size text by *width*
- * (how many columns must fit), so a line of N characters always spans the same
- * fraction of the screen in every resolution and can never overflow the edge. */
+ * X advance and the line height are 26*scale pixels, so a single number -- the
+ * cell size in framebuffer pixels -- fixes the text size and the layout.
+ *
+ * We derive it from the *width* (how many columns must fit), so a line of N
+ * characters always spans the same fraction of the screen and can never run
+ * past the edge. The SDTV width axis makes that alone insufficient: at 320 or
+ * 256 pixels wide a 40-column cell is 7 pixels, and a 26x26 glyph scaled to 7
+ * pixels is mush -- the height does not shrink with the width, so it is also
+ * only 7 scanlines tall where 640-wide gets 15. Hence the floor below: when it
+ * kicks in fewer columns fit, and callers ask text_cols() how much room they
+ * really have and pick a shorter wording. */
 #define FONTM_CELL 26.0f
 #define MENU_COLS  40.0f   /* design width: 40 chars span ~92% of the screen */
 #define HUD_COLS   44.0f
-#define TEXT_MARGIN 0.04f  /* left/right margin as a fraction of width        */
+#define TEXT_MARGIN   0.04f  /* left/right margin as a fraction of width      */
+#define TEXT_MIN_CELL 10.0f  /* smallest legible cell, framebuffer pixels     */
 
 enum { VIEW_MENU, VIEW_PATTERN };
 
@@ -189,24 +198,64 @@ static void apply_mode(int idx, int w_idx)
     gsKit_fontm_upload(gsGlobal, gsFontM);
 }
 
-/* Text scale so that `cols` characters fit within the usable width. */
-static float scale_for_cols(float cols)
+/* Width available to text, in framebuffer pixels. */
+static float text_usable(void)
 {
-    float usable = gsGlobal->Width * (1.0f - 2.0f * TEXT_MARGIN);
-    return usable / (FONTM_CELL * cols);
+    return gsGlobal->Width * (1.0f - 2.0f * TEXT_MARGIN);
 }
+
+/* Glyph cell for a `cols`-column design, honouring the legibility floor. */
+static float text_cell(float cols)
+{
+    float cell = text_usable() / cols;
+    return (cell < TEXT_MIN_CELL) ? TEXT_MIN_CELL : cell;
+}
+
+/* How many characters actually fit on a line drawn with `cell`: the design
+ * columns, or fewer when the floor raised the cell above the fitting size. */
+static int text_cols(float cell)
+{
+    return (int)(text_usable() / cell);
+}
+
+/* Menu layout.
+ *
+ * Only the top of the title and the bottom of the footer are fractions of the
+ * height; everything between them is spaced off the line height. Fractions of
+ * the height collapse when the height is small relative to the width -- 1080i
+ * is 1920x540, where the line height is 44 pixels against a 0.06*H = 32 pixel
+ * header gap, so title, subtitle and first row landed on top of each other --
+ * and a footer pinned at 0.93*H hangs its cell off the bottom of the screen. */
+#define MENU_TOP_Y 0.05f
+#define MENU_BOT_Y 0.96f
 
 static float menu_line_h(void)
 {
-    return FONTM_CELL * scale_for_cols(MENU_COLS);
+    return text_cell(MENU_COLS);
+}
+
+static float menu_sub_y(void)
+{
+    return gsGlobal->Height * MENU_TOP_Y + menu_line_h() * 1.3f;
+}
+
+static float menu_list_top(void)
+{
+    return menu_sub_y() + menu_line_h() * 1.6f;
+}
+
+static float menu_foot_y(void)
+{
+    return gsGlobal->Height * MENU_BOT_Y - menu_line_h();
 }
 
 /* How many menu rows fit on screen in the current mode. */
 static int menu_visible(void)
 {
-    float top = gsGlobal->Height * 0.18f;
-    float bot = gsGlobal->Height * 0.90f;
-    int v = (int)((bot - top) / menu_line_h());
+    float lineH = menu_line_h();
+    float top   = menu_list_top();
+    float bot   = menu_foot_y() - lineH * 0.4f;   /* gap above the footer */
+    int v = (int)((bot - top) / lineH);
     if (v < 1) v = 1;
     if (v > g_mode_count) v = g_mode_count;
     return v;
@@ -216,8 +265,10 @@ static int menu_visible(void)
 
 /* Subtitle under the title: everything you need to set up a sampling scaler
  * for the highlighted mode, or just the cable hint when there is no width
- * axis. Written into `out` (>= 48 bytes). */
-static void mode_summary(int idx, int w_idx, char *out, int outsz)
+ * axis. Drops to a compact wording when `cols` is all the line can hold -- the
+ * narrow widths are exactly the ones whose numbers you need to read. Written
+ * into `out` (>= 48 bytes). */
+static void mode_summary(int idx, int w_idx, int cols, char *out, int outsz)
 {
     const VideoMode *m = &g_modes[idx];
 
@@ -227,20 +278,33 @@ static void mode_summary(int idx, int w_idx, char *out, int outsz)
 
         snprintf(out, outsz, "%dw  ADC %d  dec %d  %d.%d spl",
                  sw->width, sdtv_master_rate(m->mode), sw->factor, t / 10, t % 10);
+        if ((int)strlen(out) > cols)
+            snprintf(out, outsz, "%dw dec%d %d.%dspl",
+                     sw->width, sw->factor, t / 10, t % 10);
     } else {
         snprintf(out, outsz, "(%s)", m->signal);
     }
 }
 
+/* Bottom hint, in decreasing length: the narrow SDTV widths cannot hold the
+ * full one, and a line that does not fit is a line drawn off the screen. */
+static const char *const menu_hints[] = {
+    "Up/Dn move  L/R width  L1/R1 page  X sel",
+    "Up/Dn move  L/R width  X sel",
+    "Up/Dn  L/R width  X",
+};
+
 static void draw_menu(int cursor, int active, int w_idx)
 {
     int   W = gsGlobal->Width;
     int   H = gsGlobal->Height;
-    float x       = W * TEXT_MARGIN;
-    float scale   = scale_for_cols(MENU_COLS);
     float lineH   = menu_line_h();
-    float listTop = H * 0.18f;
+    int   cols    = text_cols(lineH);
+    float scale   = lineH / FONTM_CELL;
+    float x       = W * TEXT_MARGIN;
+    float listTop = menu_list_top();
     int   visible = menu_visible();
+    const char *hint = menu_hints[2];
     int   start, i;
     char  summary[48];
 
@@ -256,13 +320,13 @@ static void draw_menu(int cursor, int active, int w_idx)
 
     gsKit_clear(gsGlobal, cBg);
 
-    float ax = W * (1.0f - TEXT_MARGIN) - FONTM_CELL * scale; /* scroll arrow x */
+    float ax = W * (1.0f - TEXT_MARGIN) - lineH;   /* scroll arrow x */
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.05f, 2,
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * MENU_TOP_Y, 2,
                              scale, cTitle, "PS2 Video Test Patterns");
 
-    mode_summary(cursor, w_idx, summary, sizeof(summary));
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.11f, 2,
+    mode_summary(cursor, w_idx, cols, summary, sizeof(summary));
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, menu_sub_y(), 2,
                              scale, cFoot, summary);
 
     for (i = 0; i < visible; i++) {
@@ -272,6 +336,7 @@ static void draw_menu(int cursor, int active, int w_idx)
         char cur  = (idx == cursor) ? '>' : ' ';
         char mark = (idx == active) ? '*' : ' ';
         u64  col  = (idx == cursor) ? cSel : cDim;
+        int  namew, padw;
 
         /* The width is one global setting shared by all four SDTV modes, so
          * every SDTV row shows it; only the highlighted one gets the arrows
@@ -281,7 +346,14 @@ static void draw_menu(int cursor, int active, int w_idx)
             snprintf(wbuf, sizeof(wbuf), (idx == cursor) ? "<%d>" : " %d ",
                      g_sd_widths[w_idx].width);
 
-        snprintf(row, sizeof(row), "%c%c %-17s%s", cur, mark,
+        /* Names get 17 columns so the width field lines up, and may run past
+         * that (the long VGA names do) as long as the row still fits: at the
+         * narrow widths it does not, so truncate rather than draw off-screen. */
+        namew = cols - 3 - (g_modes[idx].sdtv ? 5 : 0);
+        if (namew < 1) namew = 1;
+        padw = (namew < 17) ? namew : 17;
+
+        snprintf(row, sizeof(row), "%c%c %-*.*s%s", cur, mark, padw, namew,
                  g_modes[idx].name, wbuf);
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, x,
                                  listTop + i * lineH, 2, scale, col, row);
@@ -294,8 +366,11 @@ static void draw_menu(int cursor, int active, int w_idx)
         gsKit_fontm_print_scaled(gsGlobal, gsFontM, ax,
                                  listTop + (visible - 1) * lineH, 2, scale, cDim, "v");
 
-    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, H * 0.93f, 2,
-                             scale, cFoot, "Up/Dn move  L/R width  L1/R1 page  X sel");
+    for (i = 0; i < (int)(sizeof(menu_hints) / sizeof(menu_hints[0])); i++)
+        if ((int)strlen(menu_hints[i]) <= cols) { hint = menu_hints[i]; break; }
+
+    gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, menu_foot_y(), 2,
+                             scale, cFoot, hint);
 
     gsKit_queue_exec(gsGlobal);
     gsKit_sync_flip(gsGlobal);
@@ -315,20 +390,36 @@ static void draw_pattern(int active, int w_idx, int pattern, int level_idx,
     pattern_draw(gsGlobal, pattern, lvl);
 
     if (show_hud) {
-        float scale = scale_for_cols(HUD_COLS);
-        float lineH = FONTM_CELL * scale;
+        float lineH = text_cell(HUD_COLS);
+        int   cols  = text_cols(lineH);
+        float scale = lineH / FONTM_CELL;
         float x     = W * TEXT_MARGIN;
         float y     = H * 0.05f;
         u64   col   = GS_SETREG_RGBAQ(0x60, 0x60, 0x60, 0x80, 0x00);
-        char  l1[64], l2[64], l3[64];
+        char  line[4][64];
+        int   n = 0, i;
 
-        snprintf(l1, sizeof(l1), "%s  (%s)", m->name, m->signal);
-        mode_summary(active, w_idx, l2, sizeof(l2));
-        snprintf(l3, sizeof(l3), "%s  %s  O=menu", lvl->name, pattern_name(pattern));
+        /* The cable hint belongs to the summary line -- mode_summary() prints
+         * it for every non-SDTV mode -- so the name stands alone here. Putting
+         * m->signal in both made the HUD read "480p  (component)" and then
+         * "(component)" on the next line. */
+        snprintf(line[n++], sizeof(line[0]), "%s", m->name);
+        mode_summary(active, w_idx, cols, line[n], sizeof(line[0]));
+        n++;
 
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y, 2, scale, col, l1);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y + lineH, 2, scale, col, l2);
-        gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y + 2 * lineH, 2, scale, col, l3);
+        snprintf(line[n], sizeof(line[0]), "%s  %s  O=menu",
+                 lvl->name, pattern_name(pattern));
+        if ((int)strlen(line[n]) > cols) {
+            snprintf(line[n++], sizeof(line[0]), "%s", lvl->name);
+            snprintf(line[n++], sizeof(line[0]), "%s  O=menu",
+                     pattern_name(pattern));
+        } else {
+            n++;
+        }
+
+        for (i = 0; i < n; i++)
+            gsKit_fontm_print_scaled(gsGlobal, gsFontM, x, y + i * lineH, 2,
+                                     scale, col, line[i]);
     }
 
     gsKit_queue_exec(gsGlobal);
